@@ -1,7 +1,8 @@
-﻿.env
+.env
 .env.*
 !.env.example
 .venv/
+backend/.venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -9,13 +10,6 @@ frontend/node_modules/
 frontend/dist/
 data/
 output/
-*.mp4
-*.mov
-*.wav
-*.mp3
-*.png
-*.jpg
-!docs/*.png
 .vscode/
 Thumbs.db
 .DS_Store
