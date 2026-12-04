@@ -31,7 +31,9 @@ def test_readme_is_utf8_and_documents_target_architecture() -> None:
         assert term in content
     assert "Phase 1 - Repository foundation: complete." in content
     assert "Phase 2 - Backend foundation: complete." in content
-    assert "Phases 3-7 - Not implemented." in content
+    assert "Phase 3 - Provider and billing safety: implemented." in content
+    assert "Phases 4-7 - Not implemented." in content
+    assert "`openrouter/free` router alias is rejected" in content
     assert "Only Phase 1 is in scope now" not in content
 
 
@@ -53,7 +55,7 @@ def test_env_example_keeps_billing_defaults_fail_closed() -> None:
         "MAX_TOKENS_PER_PROJECT": "120000",
         "DEFAULT_LLM_PROVIDER": "openrouter",
         "OPENROUTER_ENABLED": "true",
-        "OPENROUTER_MODEL": "openrouter/free",
+        "OPENROUTER_MODEL": "",
         "DEEPSEEK_MODEL": "",
         "GROQ_MODEL": "",
         "ANTHROPIC_MODEL": "",
@@ -61,10 +63,7 @@ def test_env_example_keeps_billing_defaults_fail_closed() -> None:
     }
     for key, value in expected_values.items():
         assert assignments.get(key) == value
-    assert (
-        "checking official provider documentation in Phase 3+"
-        in content
-    )
+    assert "concrete model ID after its provider endpoints are verified." in content
 
     disabled_flags = (
         "DEEPSEEK_ENABLED",

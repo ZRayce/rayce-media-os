@@ -14,9 +14,10 @@ from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 
 from app.config import SecretRedactingFilter, Settings
-from app.db.models import Base, Campaign, ContentProject, UserSettings
+from app.db.models import Campaign, ContentProject, UserSettings
 from app.db.session import build_engine, build_session_factory
 from app.main import create_app
+from phase2_schema_contract import PHASE2_TABLE_NAMES, phase2_metadata
 
 
 def _test_settings(database_url: str = "sqlite:///:memory:") -> Settings:
@@ -176,20 +177,12 @@ def test_sqlite_engine_enables_foreign_key_constraints() -> None:
 
 def test_three_table_schema_enforces_unique_codes_and_cascade() -> None:
     engine = build_engine("sqlite:///:memory:")
-    Base.metadata.create_all(engine)
+    phase2_metadata.create_all(engine)
     session_factory = build_session_factory(engine)
 
     try:
-        assert set(inspect(engine).get_table_names()) == {
-            "users_settings",
-            "campaigns",
-            "content_projects",
-        }
-        assert set(Base.metadata.tables) == {
-            "users_settings",
-            "campaigns",
-            "content_projects",
-        }
+        assert set(inspect(engine).get_table_names()) == PHASE2_TABLE_NAMES
+        assert set(phase2_metadata.tables) == PHASE2_TABLE_NAMES
 
         with session_factory() as session:
             session.add(UserSettings())
@@ -249,18 +242,16 @@ def test_alembic_upgrade_matches_metadata_and_downgrade_round_trips(
         f"sqlite:///{database_file.as_posix()}",
     )
 
-    command.upgrade(alembic_config, "head")
+    command.upgrade(alembic_config, "0001")
     engine = build_engine(f"sqlite:///{database_file.as_posix()}")
     try:
         assert set(inspect(engine).get_table_names()) == {
             "alembic_version",
-            "users_settings",
-            "campaigns",
-            "content_projects",
+            *PHASE2_TABLE_NAMES,
         }
         with engine.connect() as connection:
             migration_context = MigrationContext.configure(connection)
-            assert compare_metadata(migration_context, Base.metadata) == []
+            assert compare_metadata(migration_context, phase2_metadata) == []
     finally:
         engine.dispose()
 

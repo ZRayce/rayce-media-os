@@ -50,13 +50,39 @@ The architecture diagram is a target, not a claim that every listed module exist
 
 - **Phase 1 - Repository foundation: complete.** Configuration hygiene, dependency conventions, and foundation tests are in place.
 - **Phase 2 - Backend foundation: complete.** FastAPI application factory, validated settings and log redaction, SQLAlchemy session setup, a three-table baseline schema (`users_settings`, `campaigns`, `content_projects`), Alembic migration, minimal `/health` liveness, and SQLite/PostgreSQL migration tests are included.
-- **Phases 3-7 - Not implemented.** Provider adapters and runtime `BudgetGuard`, nine agents, the worker and FFmpeg pipeline, the React dashboard, and end-to-end release verification remain future work.
+- **Phase 3 - Provider and billing safety: implemented.** The backend includes the OpenRouter free-endpoint adapter, a database-backed `BudgetGuard`/gateway, an append-only usage ledger, reservation recovery, and operator reconciliation. Provider calls are not exposed as an HTTP route yet.
+- **Phases 4-7 - Not implemented.** The nine agents, worker and FFmpeg pipeline, React dashboard, and end-to-end release verification remain future work.
 
 ## Billing and provider safety
 
-The `.env.example` values are configuration defaults, not billing enforcement. Paid APIs and paid fallback default to disabled, spend caps default to `0.00`, and OpenRouter's free router is selected by default. Phase 2 makes no provider calls and does not implement a provider adapter or runtime budget guard.
+The `.env.example` values are configuration defaults, not billing enforcement. Phase 3 only permits a concrete OpenRouter model when every active endpoint's reported prices are exactly zero. The configured model must be pinned in `OPENROUTER_MODEL`; it is intentionally blank by default. The `openrouter/free` router alias is rejected because its selected model may be billed. Before each completion, the adapter fetches endpoint pricing evidence, selects only verified endpoint tags, and disables provider fallback.
 
-Phase 3 must determine free-provider eligibility in trusted adapter code, enforce budgets server-side, fail closed when limits cannot be checked, and never silently fall back to a paid provider. Environment labels alone are not a security boundary. Disabled-provider model IDs remain blank until verified against official provider documentation. Replace `APP_SECRET_KEY` with a generated secret before using the application outside local development.
+The database-backed `BudgetGuard` checks request, token, project, spend, concurrency, and cooldown limits before dispatch. It fails closed when pricing evidence or accounting state is unavailable. Timeouts and anomalous provider responses leave a reservation for reconciliation and open the global circuit breaker; only safe pre-send connection failures may be retried. The gateway is available through `get_llm_gateway`; provider adapters are not exposed to routes or agents.
+
+OpenRouter's [usage-accounting documentation](https://openrouter.ai/docs/cookbook/administration/usage-accounting) describes the response `usage.cost` value in credits (checked 2026-12-04). This implementation does not assume a credit-to-USD conversion: a nonzero reported cost is recorded as raw evidence, treated as unexpected, and blocks further calls until an operator reconciles the reservation using a verified USD amount. Exact-zero cost can be verified without a conversion. No paid completion request is used by the automated tests.
+
+After applying migrations, initialize the singleton settings row before enabling LLM execution:
+
+```powershell
+Set-Location backend
+alembic upgrade head
+python -m app.services.budget_guard bootstrap
+```
+
+For unresolved reservations, record an operator decision using an audited adjustment. Enter a verified USD amount as `--cost-delta-usd`; do not copy the provider's raw credit value without verifying its USD equivalent:
+
+```powershell
+python -m app.services.budget_guard reconcile `
+  --reservation-id 123 `
+  --operator-id "Rayce" `
+  --action CONFIRM_SETTLED `
+  --cost-delta-usd 0.000002 `
+  --cost-status UNEXPECTED_CHARGE `
+  --token-delta 0 `
+  --reason "Verified against the OpenRouter account usage page."
+```
+
+Replace `APP_SECRET_KEY` with a generated secret before using the application outside local development. Disabled-provider model IDs remain blank until verified against official provider documentation.
 
 ## Development setup
 
@@ -79,9 +105,9 @@ Both `GET /health` and `GET /api/v1/health` are liveness endpoints and return on
 
 ## Migration validation
 
-The local suite checks SQLite migration upgrade/downgrade and schema metadata consistency. PostgreSQL-specific migration coverage is in `backend/tests/test_postgres_migrations.py`; it runs when `POSTGRES_TEST_DATABASE_URL` points to a disposable PostgreSQL test database. GitHub Actions starts an ephemeral PostgreSQL 16 service and sets this variable for the test job. Do not point it at a production or shared database: the test upgrades and downgrades its target schema.
+The local suite checks SQLite migration upgrade/downgrade, schema metadata consistency, audit triggers, provider routing, and budget accounting. PostgreSQL-specific migration, trigger, and global concurrency tests are in `backend/tests/test_postgres_migrations.py`; they run when `POSTGRES_TEST_DATABASE_URL` points to a disposable local `rayce_test` database. GitHub Actions starts an ephemeral PostgreSQL 16 service and sets this variable for the test job. Do not point it at a production or shared database: the tests upgrade and downgrade their target schema.
 
-Phase 2 does not make live AI-provider calls. PostgreSQL CI validates migration behavior; it does not connect to Neon.
+Automated tests use the deterministic mock provider and HTTP transport; they do not make live AI-provider calls. PostgreSQL CI validates migration and database behavior; it does not connect to Neon.
 
 ## Local hardware profile
 

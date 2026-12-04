@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from app.api.v1.health import LivenessResponse, router as health_router
 from app.config import Settings, configure_logging, get_settings
 from app.db.session import build_engine, build_session_factory
+from app.services.budget_guard import BudgetGuard, LLMGateway
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -24,12 +25,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         engine = build_engine(
             resolved_settings.database_url.get_secret_value()
         )
-        app.state.settings = resolved_settings
-        app.state.engine = engine
-        app.state.session_factory = build_session_factory(engine)
+        gateway: LLMGateway | None = None
         try:
+            app.state.settings = resolved_settings
+            app.state.engine = engine
+            app.state.session_factory = build_session_factory(engine)
+            budget_guard = BudgetGuard(
+                app.state.session_factory,
+                resolved_settings,
+            )
+            gateway = LLMGateway(budget_guard)
+            app.state.llm_gateway = gateway
+            budget_guard.startup_check()
             yield
         finally:
+            if gateway is not None:
+                gateway.close()
             engine.dispose()
 
     app = FastAPI(

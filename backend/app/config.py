@@ -46,14 +46,20 @@ class Settings(BaseSettings):
     max_llm_requests_per_day: int = Field(default=30, ge=1)
     max_llm_requests_per_minute: int = Field(default=10, ge=1)
     max_llm_concurrent_requests: int = Field(default=1, ge=1)
-    llm_timeout_seconds: int = Field(default=45, ge=5, le=300)
+    llm_timeout_seconds: int = Field(default=45, ge=5, le=45)
 
     default_llm_provider: str = "openrouter"
 
     openrouter_enabled: bool = True
     openrouter_api_key: SecretStr = SecretStr("")
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    openrouter_model: str = "openrouter/free"
+    openrouter_model: str = ""
+    openrouter_pricing_cache_ttl_seconds: int = Field(default=900, ge=1, le=900)
+    openrouter_pricing_cache_max_entries: int = Field(
+        default=32,
+        ge=1,
+        le=128,
+    )
 
     deepseek_enabled: bool = False
     deepseek_api_key: SecretStr = SecretStr("")
