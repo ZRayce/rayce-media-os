@@ -5,6 +5,7 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -57,17 +58,17 @@ class Settings(BaseSettings):
     deepseek_enabled: bool = False
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_base_url: str = "https://api.deepseek.com/v1"
-    deepseek_model: str = "deepseek-flash"
+    deepseek_model: str = ""
 
     groq_enabled: bool = False
     groq_api_key: SecretStr = SecretStr("")
     groq_base_url: str = "https://api.groq.com/openai/v1"
-    groq_model: str = "openai/gpt-oss-20b"
+    groq_model: str = ""
 
     anthropic_enabled: bool = False
     anthropic_api_key: SecretStr = SecretStr("")
     anthropic_base_url: str = "https://api.anthropic.com/v1"
-    anthropic_model: str = "claude-haiku-5-5"
+    anthropic_model: str = ""
 
     gemini_enabled: bool = False
     gemini_api_key: SecretStr = SecretStr("")
@@ -135,8 +136,12 @@ class Settings(BaseSettings):
         return self
 
     def secret_values(self) -> list[str]:
+        database_url = self.database_url.get_secret_value()
+        database_password = urlsplit(database_url).password
         candidates = (
-            self.database_url.get_secret_value(),
+            database_url,
+            database_password,
+            unquote(database_password) if database_password else None,
             self.app_secret_key.get_secret_value(),
             self.openrouter_api_key.get_secret_value(),
             self.deepseek_api_key.get_secret_value(),
@@ -165,16 +170,38 @@ class SecretRedactingFilter(logging.Filter):
             value = value.replace(secret, "[REDACTED]")
         return value
 
+    def _redact_structured(self, value: object) -> object:
+        if isinstance(value, str):
+            return self._redact(value)
+        if isinstance(value, dict):
+            return {
+                self._redact_structured(key): self._redact_structured(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [self._redact_structured(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self._redact_structured(item) for item in value)
+        return value
+
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
         redacted = self._redact(message)
         if redacted != message:
             record.msg = redacted
             record.args = ()
-        if record.exc_text:
+
+        if record.exc_info:
+            record.exc_text = self._redact(
+                logging.Formatter().formatException(record.exc_info)
+            )
+            record.exc_info = None
+        elif record.exc_text:
             record.exc_text = self._redact(record.exc_text)
-        if record.stack_info:
-            record.stack_info = self._redact(record.stack_info)
+
+        for key, value in record.__dict__.items():
+            if key not in {"exc_info", "exc_text"}:
+                record.__dict__[key] = self._redact_structured(value)
         return True
 
 
@@ -182,9 +209,30 @@ def configure_logging(settings: Settings) -> None:
     root_logger = logging.getLogger()
     root_logger.setLevel(getattr(logging, settings.log_level))
     redactor = SecretRedactingFilter(settings)
-    for handler in root_logger.handlers:
-        handler.addFilter(redactor)
-    root_logger.addFilter(redactor)
+
+    def attach(logger: logging.Logger) -> None:
+        logger.filters[:] = [
+            item
+            for item in logger.filters
+            if not isinstance(item, SecretRedactingFilter)
+        ]
+        logger.addFilter(redactor)
+        for handler in logger.handlers:
+            handler.filters[:] = [
+                item
+                for item in handler.filters
+                if not isinstance(item, SecretRedactingFilter)
+            ]
+            handler.addFilter(redactor)
+
+    for logger_name in (
+        "",
+        "uvicorn",
+        "uvicorn.error",
+        "uvicorn.access",
+        "sqlalchemy.engine",
+    ):
+        attach(logging.getLogger(logger_name))
 
 
 @lru_cache(maxsize=1)

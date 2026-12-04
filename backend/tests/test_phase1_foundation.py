@@ -29,7 +29,10 @@ def test_readme_is_utf8_and_documents_target_architecture() -> None:
     assert len(content.strip()) > 100
     for term in ("FastAPI", "Pydantic Settings", "Neon PostgreSQL", "FFmpeg", "Pillow"):
         assert term in content
-    assert "Only Phase 1 is in scope now" in content
+    assert "Phase 1 - Repository foundation: complete." in content
+    assert "Phase 2 - Backend foundation: complete." in content
+    assert "Phases 3-7 - Not implemented." in content
+    assert "Only Phase 1 is in scope now" not in content
 
 
 def test_env_example_keeps_billing_defaults_fail_closed() -> None:
@@ -51,9 +54,17 @@ def test_env_example_keeps_billing_defaults_fail_closed() -> None:
         "DEFAULT_LLM_PROVIDER": "openrouter",
         "OPENROUTER_ENABLED": "true",
         "OPENROUTER_MODEL": "openrouter/free",
+        "DEEPSEEK_MODEL": "",
+        "GROQ_MODEL": "",
+        "ANTHROPIC_MODEL": "",
+        "GEMINI_MODEL": "",
     }
     for key, value in expected_values.items():
         assert assignments.get(key) == value
+    assert (
+        "checking official provider documentation in Phase 3+"
+        in content
+    )
 
     disabled_flags = (
         "DEEPSEEK_ENABLED",
