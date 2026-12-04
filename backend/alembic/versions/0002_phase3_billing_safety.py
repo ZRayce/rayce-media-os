@@ -171,7 +171,8 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
             "status IN ('RESERVED', 'SUBMITTED_TO_PROVIDER', 'SUCCEEDED', "
-            "'FAILED_BEFORE_SUBMISSION', 'UNKNOWN_EXECUTION_OUTCOME', "
+            "'FAILED_BEFORE_SUBMISSION', 'REJECTED_BY_PROVIDER', "
+            "'UNKNOWN_EXECUTION_OUTCOME', "
             "'RECOVERED_EXPIRED')",
             name="ck_llm_request_attempts_status",
         ),
@@ -237,7 +238,8 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "outcome_status IN ('REJECTED_BEFORE_RESERVATION', 'SETTLED', "
-            "'RELEASED_PRE_DISPATCH', 'NEEDS_RECONCILIATION')",
+            "'RELEASED_PRE_DISPATCH', 'PROVIDER_REJECTED', "
+            "'NEEDS_RECONCILIATION')",
             name="ck_llm_usage_ledger_outcome",
         ),
         sa.CheckConstraint(
@@ -249,11 +251,6 @@ def upgrade() -> None:
             ["reservation_id"],
             ["llm_budget_reservations.id"],
             ondelete="RESTRICT",
-        ),
-        sa.ForeignKeyConstraint(
-            ["project_id"],
-            ["content_projects.id"],
-            ondelete="SET NULL",
         ),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(

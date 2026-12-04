@@ -264,7 +264,8 @@ class LLMRequestAttempt(Base):
         ),
         CheckConstraint(
             "status IN ('RESERVED', 'SUBMITTED_TO_PROVIDER', 'SUCCEEDED', "
-            "'FAILED_BEFORE_SUBMISSION', 'UNKNOWN_EXECUTION_OUTCOME', "
+            "'FAILED_BEFORE_SUBMISSION', 'REJECTED_BY_PROVIDER', "
+            "'UNKNOWN_EXECUTION_OUTCOME', "
             "'RECOVERED_EXPIRED')",
             name="ck_llm_request_attempts_status",
         ),
@@ -314,7 +315,8 @@ class LLMUsageLedger(Base):
         ),
         CheckConstraint(
             "outcome_status IN ('REJECTED_BEFORE_RESERVATION', 'SETTLED', "
-            "'RELEASED_PRE_DISPATCH', 'NEEDS_RECONCILIATION')",
+            "'RELEASED_PRE_DISPATCH', 'PROVIDER_REJECTED', "
+            "'NEEDS_RECONCILIATION')",
             name="ck_llm_usage_ledger_outcome",
         ),
         CheckConstraint(
@@ -333,10 +335,7 @@ class LLMUsageLedger(Base):
         ForeignKey("llm_budget_reservations.id", ondelete="RESTRICT"),
         nullable=True,
     )
-    project_id: Mapped[int | None] = mapped_column(
-        ForeignKey("content_projects.id", ondelete="SET NULL"),
-        nullable=True,
-    )
+    project_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     provider_name: Mapped[str] = mapped_column(String(64), nullable=False)
     requested_model_id: Mapped[str] = mapped_column(String(160), nullable=False)
     actual_model_id: Mapped[str | None] = mapped_column(

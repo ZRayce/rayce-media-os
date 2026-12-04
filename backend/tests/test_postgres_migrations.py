@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from datetime import timedelta
 from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
@@ -21,8 +22,13 @@ from app.db.models import (
     Base,
     Campaign,
     ContentProject,
+    LLMBudgetLock,
+    LLMBudgetReservation,
+    LLMLedgerAdjustment,
+    LLMRequestAttempt,
     LLMUsageLedger,
     UserSettings,
+    utcnow,
 )
 from app.db.session import build_engine, build_session_factory
 from app.providers.llm.base import (
@@ -33,7 +39,11 @@ from app.providers.llm.base import (
     RequestCategory,
 )
 from app.providers.llm.mock import MockLLMProvider
-from app.services.budget_guard import BudgetGuard, BudgetLimitExceededError
+from app.services.budget_guard import (
+    BudgetGuard,
+    BudgetLimitExceededError,
+    CircuitBreakerOpenError,
+)
 from phase2_schema_contract import PHASE2_TABLE_NAMES, phase2_metadata
 
 
@@ -297,37 +307,206 @@ def test_postgres_phase3_migration_triggers_and_concurrency() -> None:
                 temperature=0.2,
             )
 
+        first_request = request()
         results: list[object] = []
         failures: list[Exception] = []
+        second_failures: list[Exception] = []
+        second_finished = Event()
 
         def execute_first() -> None:
             try:
-                results.append(guard.execute_guarded(request()))
+                results.append(guard.execute_guarded(first_request))
             except Exception as exc:
                 failures.append(exc)
 
+        def execute_second() -> None:
+            try:
+                guard.execute_guarded(request())
+            except Exception as exc:
+                second_failures.append(exc)
+            finally:
+                second_finished.set()
+
         worker = Thread(target=execute_first)
         worker.start()
+        second_worker = Thread(target=execute_second)
         try:
             assert started.wait(timeout=10)
-            with pytest.raises(BudgetLimitExceededError):
-                guard.execute_guarded(request())
+            second_worker.start()
+            assert second_finished.wait(timeout=10)
         finally:
             release.set()
             worker.join(timeout=15)
+            if second_worker.ident is not None:
+                second_worker.join(timeout=15)
         assert not worker.is_alive()
+        assert not second_worker.is_alive()
         assert failures == []
+        assert len(second_failures) == 1
+        assert isinstance(second_failures[0], BudgetLimitExceededError)
         assert len(results) == 1
         assert isinstance(results[0], ProviderExecutionResult)
         assert provider.calls == 1
 
-        with session_factory() as session, session.begin():
-            session.execute(
-                delete(ContentProject).where(ContentProject.id == project_id)
+        with session_factory() as session:
+            reservation = session.scalar(
+                select(LLMBudgetReservation).where(
+                    LLMBudgetReservation.request_id
+                    == str(first_request.request_id)
+                )
             )
+            assert reservation is not None
+            historical_ledger = session.scalar(
+                select(LLMUsageLedger).where(
+                    LLMUsageLedger.reservation_id == reservation.id
+                )
+            )
+            assert historical_ledger is not None
+            historical_reservation_id = reservation.id
+            historical_ledger_id = historical_ledger.id
+        with session_factory() as session, session.begin():
+            adjustment = LLMLedgerAdjustment(
+                ledger_id=historical_ledger_id,
+                reservation_id=historical_reservation_id,
+                operator_id="postgres-test",
+                resolution_action="CONFIRM_SETTLED",
+                cost_delta_usd=0,
+                resolved_cost_status=CostStatus.VERIFIED_ZERO.value,
+                token_delta=0,
+                reason="Immutable-trigger fixture.",
+                created_at=utcnow(),
+            )
+            session.add(adjustment)
+            session.flush()
+            adjustment_id = adjustment.id
+
+        mutation_statements = (
+            update(LLMUsageLedger)
+            .where(LLMUsageLedger.id == historical_ledger_id)
+            .values(failure_reason="mutation"),
+            delete(LLMUsageLedger).where(
+                LLMUsageLedger.id == historical_ledger_id
+            ),
+            update(LLMLedgerAdjustment)
+            .where(LLMLedgerAdjustment.id == adjustment_id)
+            .values(reason="mutation"),
+            delete(LLMLedgerAdjustment).where(
+                LLMLedgerAdjustment.id == adjustment_id
+            ),
+        )
+        for statement in mutation_statements:
+            with session_factory() as session:
+                with pytest.raises(SQLAlchemyError) as error:
+                    session.execute(statement)
+                    session.commit()
+                assert "LLM audit records are append-only" in str(error.value)
+                session.rollback()
+
+        breaker_locked = Event()
+        release_breaker = Event()
+        authorization_finished = Event()
+        breaker_failures: list[Exception] = []
+        authorization_failures: list[Exception] = []
+        with session_factory() as session, session.begin():
+            race_reservation = LLMBudgetReservation(
+                request_id=str(uuid4()),
+                payload_hash="b" * 64,
+                project_id=project_id,
+                provider_name="mock",
+                requested_model_id="test/mock:free",
+                request_category=RequestCategory.INITIAL_POST_PRODUCTION.value,
+                status="RESERVED",
+                reserved_cost_usd=0,
+                reserved_tokens=1,
+                expires_at=utcnow() + timedelta(minutes=5),
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+            session.add(race_reservation)
+            session.flush()
+            race_attempt = LLMRequestAttempt(
+                reservation_id=race_reservation.id,
+                attempt_number=1,
+                status="RESERVED",
+                created_at=utcnow(),
+            )
+            session.add(race_attempt)
+            session.flush()
+            race_reservation_id = race_reservation.id
+            race_attempt_id = race_attempt.id
+
+        def trip_circuit_breaker() -> None:
+            try:
+                with session_factory() as session, session.begin():
+                    lock = session.scalar(
+                        select(LLMBudgetLock)
+                        .where(LLMBudgetLock.lock_key == "global_llm")
+                        .with_for_update()
+                    )
+                    if lock is None:
+                        raise RuntimeError("global LLM budget lock is missing")
+                    lock.circuit_broken_at = utcnow()
+                    lock.circuit_broken_reason = "concurrent_test"
+                    breaker_locked.set()
+                    if not release_breaker.wait(timeout=10):
+                        raise TimeoutError("authorization test did not release lock")
+            except Exception as exc:
+                breaker_failures.append(exc)
+
+        def authorize_dispatch() -> None:
+            try:
+                guard._mark_submitted(
+                    race_reservation_id,
+                    race_attempt_id,
+                    remaining_deadline_seconds=30,
+                )
+            except Exception as exc:
+                authorization_failures.append(exc)
+            finally:
+                authorization_finished.set()
+
+        breaker_worker = Thread(target=trip_circuit_breaker)
+        breaker_worker.start()
+        assert breaker_locked.wait(timeout=10)
+        authorization_worker = Thread(target=authorize_dispatch)
+        authorization_worker.start()
+        authorization_completed_while_locked = authorization_finished.wait(
+            timeout=0.25
+        )
+        release_breaker.set()
+        breaker_worker.join(timeout=15)
+        authorization_worker.join(timeout=15)
+        assert not breaker_worker.is_alive()
+        assert not authorization_worker.is_alive()
+        assert breaker_failures == []
+        assert not authorization_completed_while_locked
+        assert len(authorization_failures) == 1
+        assert isinstance(authorization_failures[0], CircuitBreakerOpenError)
+        with session_factory() as session:
+            race_attempt = session.get(LLMRequestAttempt, race_attempt_id)
+            assert race_attempt is not None
+            assert race_attempt.status == "RESERVED"
+            assert race_attempt.submitted_to_provider_at is None
+        assert provider.calls == 1
+
+        with session_factory() as session, session.begin():
             session.execute(
                 delete(Campaign).where(Campaign.id == project.campaign_id)
             )
+        with session_factory() as session:
+            assert session.get(ContentProject, project_id) is None
+            reservation = session.get(
+                LLMBudgetReservation,
+                historical_reservation_id,
+            )
+            historical_ledger = session.get(
+                LLMUsageLedger,
+                historical_ledger_id,
+            )
+            assert reservation is not None
+            assert historical_ledger is not None
+            assert reservation.project_id is None
+            assert historical_ledger.project_id == project_id
         command.downgrade(alembic_config, "0001")
     finally:
         engine.dispose()

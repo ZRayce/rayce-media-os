@@ -13,6 +13,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 PLACEHOLDER_SECRET = "replace-with-local-random-hex"
+RESERVATION_LEASE_MARGIN_SECONDS = 30
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
 
@@ -131,6 +132,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "APP_SECRET_KEY must be replaced with a random secret of at least "
                 "32 characters in production."
+            )
+
+        minimum_safe_lease = (
+            self.llm_timeout_seconds + RESERVATION_LEASE_MARGIN_SECONDS
+        )
+        if self.worker_lease_seconds < minimum_safe_lease:
+            raise ValueError(
+                f"WORKER_LEASE_SECONDS ({self.worker_lease_seconds}) must be at "
+                "least LLM_TIMEOUT_SECONDS + "
+                f"{RESERVATION_LEASE_MARGIN_SECONDS} ({minimum_safe_lease})."
             )
 
         if self.worker_heartbeat_seconds >= self.worker_lease_seconds:

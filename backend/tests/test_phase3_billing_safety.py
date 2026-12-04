@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from decimal import Decimal
 from uuid import uuid4
@@ -23,6 +24,7 @@ from app.db.models import (
     LLMBudgetLock,
     LLMBudgetReservation,
     LLMLedgerAdjustment,
+    LLMRequestAttempt,
     LLMUsageLedger,
     UserSettings,
     utcnow,
@@ -35,7 +37,13 @@ from app.providers.llm.base import (
     CostStatus,
     IdempotentReplayResult,
     LLMExecutionRequest,
+    ProviderAuthError,
+    ProviderBadRequestError,
     ProviderExecutionResult,
+    ProviderInsufficientCreditsError,
+    ProviderInvalidResponseError,
+    ProviderRateLimitError,
+    ProviderServerError,
     ProviderTimeoutError,
     ProviderUsageMetadata,
     RequestCategory,
@@ -44,9 +52,12 @@ from app.providers.llm.mock import MockLLMProvider
 from app.providers.llm.openrouter import OpenRouterFreeAdapter
 from app.services.budget_guard import (
     BudgetGuard,
+    BudgetGuardUnavailableError,
+    CircuitBreakerOpenError,
     IdempotencyConflictError,
     LLMGateway,
     NeedsReconciliationError,
+    ProviderCooldownError,
     ReconciliationError,
     reconcile_reservation,
 )
@@ -101,6 +112,43 @@ def billing_database():
         engine.dispose()
 
 
+def _seed_dispatch_state(
+    session_factory,
+    *,
+    reservation_status: str = "RESERVED",
+    attempt_status: str = "RESERVED",
+    expires_at=None,
+) -> tuple[int, int]:
+    now = utcnow()
+    request = _request()
+    with session_factory() as session, session.begin():
+        reservation = LLMBudgetReservation(
+            request_id=str(request.request_id),
+            payload_hash="a" * 64,
+            project_id=1,
+            provider_name="mock",
+            requested_model_id="test/mock:free",
+            request_category=RequestCategory.INITIAL_POST_PRODUCTION.value,
+            status=reservation_status,
+            reserved_cost_usd=Decimal("0"),
+            reserved_tokens=256,
+            expires_at=expires_at or now + timedelta(minutes=5),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(reservation)
+        session.flush()
+        attempt = LLMRequestAttempt(
+            reservation_id=reservation.id,
+            attempt_number=1,
+            status=attempt_status,
+            created_at=now,
+        )
+        session.add(attempt)
+        session.flush()
+        return reservation.id, attempt.id
+
+
 def test_request_is_immutable_and_rejects_non_openrouter_routes() -> None:
     request = _request()
     with pytest.raises(ValidationError):
@@ -112,6 +160,239 @@ def test_request_is_immutable_and_rejects_non_openrouter_routes() -> None:
                 "provider_preference": "deepseek",
             }
         )
+
+
+def test_settings_require_lease_longer_than_llm_timeout_and_margin() -> None:
+    with pytest.raises(ValidationError, match="WORKER_LEASE_SECONDS"):
+        Settings(
+            app_env="test",
+            database_url=SecretStr("sqlite:///:memory:"),
+            worker_lease_seconds=30,
+            worker_heartbeat_seconds=5,
+        )
+
+
+def test_dispatch_authorization_renews_lease_and_marks_attempt_submitted(
+    billing_database,
+) -> None:
+    settings = _settings()
+    guard = BudgetGuard(
+        billing_database,
+        settings,
+        provider=MockLLMProvider(settings),
+    )
+    reservation_id, attempt_id = _seed_dispatch_state(billing_database)
+    before = utcnow()
+
+    guard._mark_submitted(
+        reservation_id,
+        attempt_id,
+        remaining_deadline_seconds=45,
+    )
+
+    with billing_database() as session:
+        reservation = session.get(LLMBudgetReservation, reservation_id)
+        attempt = session.get(LLMRequestAttempt, attempt_id)
+        expires_at = reservation.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=before.tzinfo)
+        assert expires_at >= before + timedelta(seconds=119)
+        assert attempt.status == "SUBMITTED_TO_PROVIDER"
+        assert attempt.submitted_to_provider_at is not None
+
+
+def test_expired_reservation_is_recovered_before_dispatch(
+    billing_database,
+) -> None:
+    settings = _settings()
+    guard = BudgetGuard(
+        billing_database,
+        settings,
+        provider=MockLLMProvider(settings),
+    )
+    reservation_id, attempt_id = _seed_dispatch_state(
+        billing_database,
+        expires_at=utcnow() - timedelta(seconds=1),
+    )
+
+    with pytest.raises(CircuitBreakerOpenError):
+        guard._mark_submitted(
+            reservation_id,
+            attempt_id,
+            remaining_deadline_seconds=10,
+        )
+
+    with billing_database() as session:
+        reservation = session.get(LLMBudgetReservation, reservation_id)
+        attempt = session.get(LLMRequestAttempt, attempt_id)
+        ledger = session.scalar(
+            select(LLMUsageLedger).where(
+                LLMUsageLedger.reservation_id == reservation_id
+            )
+        )
+        lock = session.get(LLMBudgetLock, "global_llm")
+        assert reservation.status == "NEEDS_RECONCILIATION"
+        assert attempt.status == "RECOVERED_EXPIRED"
+        assert ledger.outcome_status == "NEEDS_RECONCILIATION"
+        assert lock.circuit_broken_at is not None
+
+
+@pytest.mark.parametrize(
+    "reservation_status",
+    ("NEEDS_RECONCILIATION", "RELEASED"),
+)
+def test_non_active_reservations_cannot_be_authorized_for_dispatch(
+    billing_database,
+    reservation_status: str,
+) -> None:
+    settings = _settings()
+    guard = BudgetGuard(
+        billing_database,
+        settings,
+        provider=MockLLMProvider(settings),
+    )
+    reservation_id, attempt_id = _seed_dispatch_state(
+        billing_database,
+        reservation_status=reservation_status,
+    )
+
+    with pytest.raises(BudgetGuardUnavailableError):
+        guard._mark_submitted(
+            reservation_id,
+            attempt_id,
+            remaining_deadline_seconds=10,
+        )
+
+
+@pytest.mark.parametrize("block_reason", ("circuit", "cooldown"))
+def test_global_circuit_or_cooldown_blocks_dispatch_authorization(
+    billing_database,
+    block_reason: str,
+) -> None:
+    settings = _settings()
+    guard = BudgetGuard(
+        billing_database,
+        settings,
+        provider=MockLLMProvider(settings),
+    )
+    reservation_id, attempt_id = _seed_dispatch_state(billing_database)
+    with billing_database() as session, session.begin():
+        lock = session.get(LLMBudgetLock, "global_llm")
+        if block_reason == "circuit":
+            lock.circuit_broken_at = utcnow()
+        else:
+            lock.cooldown_until = utcnow() + timedelta(minutes=1)
+
+    expected_error = (
+        CircuitBreakerOpenError
+        if block_reason == "circuit"
+        else ProviderCooldownError
+    )
+    with pytest.raises(expected_error):
+        guard._mark_submitted(
+            reservation_id,
+            attempt_id,
+            remaining_deadline_seconds=10,
+        )
+
+
+def test_retry_authorization_renews_lease_before_creating_attempt(
+    billing_database,
+) -> None:
+    settings = _settings()
+    guard = BudgetGuard(
+        billing_database,
+        settings,
+        provider=MockLLMProvider(settings),
+    )
+    reservation_id, _ = _seed_dispatch_state(
+        billing_database,
+        attempt_status="FAILED_BEFORE_SUBMISSION",
+    )
+    before = utcnow()
+
+    retry_attempt_id = guard._create_retry_attempt_for_test(
+        reservation_id,
+        2,
+        remaining_deadline_seconds=45,
+    )
+
+    assert retry_attempt_id is not None
+    with billing_database() as session:
+        reservation = session.get(LLMBudgetReservation, reservation_id)
+        attempt = session.get(LLMRequestAttempt, retry_attempt_id)
+        expires_at = reservation.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=before.tzinfo)
+        assert expires_at >= before + timedelta(seconds=119)
+        assert attempt.attempt_number == 2
+        assert attempt.status == "RESERVED"
+
+
+@pytest.mark.parametrize(
+    "block_reason",
+    ("expired", "reconciled", "circuit", "cooldown", "deadline"),
+)
+def test_retry_authorization_rejects_expired_or_blocked_reservations(
+    billing_database,
+    block_reason: str,
+) -> None:
+    settings = _settings()
+    guard = BudgetGuard(
+        billing_database,
+        settings,
+        provider=MockLLMProvider(settings),
+    )
+    reservation_status = (
+        "NEEDS_RECONCILIATION"
+        if block_reason == "reconciled"
+        else "RESERVED"
+    )
+    expires_at = (
+        utcnow() - timedelta(seconds=1)
+        if block_reason == "expired"
+        else None
+    )
+    reservation_id, _ = _seed_dispatch_state(
+        billing_database,
+        reservation_status=reservation_status,
+        attempt_status="FAILED_BEFORE_SUBMISSION",
+        expires_at=expires_at,
+    )
+    if block_reason in ("circuit", "cooldown"):
+        with billing_database() as session, session.begin():
+            lock = session.get(LLMBudgetLock, "global_llm")
+            assert lock is not None
+            if block_reason == "circuit":
+                lock.circuit_broken_at = utcnow()
+            else:
+                lock.cooldown_until = utcnow() + timedelta(minutes=1)
+
+    retry_attempt_id = guard._create_retry_attempt_for_test(
+        reservation_id,
+        2,
+        remaining_deadline_seconds=(
+            0 if block_reason == "deadline" else 10
+        ),
+    )
+
+    assert retry_attempt_id is None
+    with billing_database() as session:
+        reservation = session.get(LLMBudgetReservation, reservation_id)
+        attempts = session.scalars(
+            select(LLMRequestAttempt).where(
+                LLMRequestAttempt.reservation_id == reservation_id
+            )
+        ).all()
+        assert reservation is not None
+        assert len(attempts) == 1
+        if block_reason == "expired":
+            lock = session.get(LLMBudgetLock, "global_llm")
+            assert reservation.status == "NEEDS_RECONCILIATION"
+            assert lock is not None
+            assert lock.circuit_broken_at is not None
+        elif block_reason == "reconciled":
+            assert reservation.status == "NEEDS_RECONCILIATION"
 
 
 def test_success_settles_and_replays_without_another_provider_call(
@@ -242,14 +523,25 @@ def test_inconsistent_usage_cannot_be_recorded_as_verified_zero(
         assert ledger.actual_cost_usd == Decimal("0.000000")
 
 
+@pytest.mark.parametrize(
+    "provider_error",
+    (
+        ProviderTimeoutError("ambiguous response"),
+        ProviderServerError("upstream failure", status_code=500),
+        ProviderServerError(
+            "service unavailable",
+            status_code=503,
+            retry_after_seconds=99_999,
+        ),
+        ProviderInvalidResponseError("invalid JSON", status_code=200),
+    ),
+)
 def test_ambiguous_provider_failure_keeps_reservation_and_breaks_circuit(
     billing_database,
+    provider_error,
 ) -> None:
     settings = _settings()
-    provider = MockLLMProvider(
-        settings,
-        failures=(ProviderTimeoutError("ambiguous response"),),
-    )
+    provider = MockLLMProvider(settings, failures=(provider_error,))
     guard = BudgetGuard(billing_database, settings, provider=provider)
 
     with pytest.raises(NeedsReconciliationError):
@@ -259,10 +551,111 @@ def test_ambiguous_provider_failure_keeps_reservation_and_breaks_circuit(
         reservation = session.scalar(select(LLMBudgetReservation))
         lock = session.get(LLMBudgetLock, "global_llm")
         ledger = session.scalar(select(LLMUsageLedger))
+        attempt = session.scalar(select(LLMRequestAttempt))
         assert reservation.status == "NEEDS_RECONCILIATION"
         assert lock.circuit_broken_at is not None
         assert ledger.cost_status == CostStatus.UNKNOWN.value
         assert ledger.actual_cost_usd is None
+        assert attempt.status == "UNKNOWN_EXECUTION_OUTCOME"
+        assert attempt.submitted_to_provider_at is not None
+        assert provider.calls == 1
+        if provider_error.status_code == 503:
+            assert lock.cooldown_until is not None
+        else:
+            assert lock.cooldown_until is None
+
+
+@pytest.mark.parametrize(
+    "provider_error",
+    (
+        ProviderBadRequestError("bad request", status_code=400),
+        ProviderAuthError("unauthorized", status_code=401),
+        ProviderInsufficientCreditsError("insufficient credits", status_code=402),
+        ProviderAuthError("forbidden", status_code=403),
+        ProviderRateLimitError(
+            "rate limited",
+            status_code=429,
+            retry_after_seconds=99_999,
+        ),
+    ),
+)
+def test_definitive_provider_rejections_release_without_breaking_circuit(
+    billing_database,
+    provider_error,
+) -> None:
+    settings = _settings()
+    provider = MockLLMProvider(settings, failures=(provider_error,))
+    guard = BudgetGuard(billing_database, settings, provider=provider)
+    started_at = utcnow()
+
+    with pytest.raises(type(provider_error)):
+        guard.execute_guarded(_request())
+
+    with billing_database() as session:
+        reservation = session.scalar(select(LLMBudgetReservation))
+        attempt = session.scalar(select(LLMRequestAttempt))
+        ledger = session.scalar(select(LLMUsageLedger))
+        lock = session.get(LLMBudgetLock, "global_llm")
+        count = guard._attempt_count(
+            session,
+            start=started_at - timedelta(seconds=1),
+            end=utcnow() + timedelta(seconds=1),
+        )
+        assert reservation.status == "RELEASED"
+        assert attempt.status == "REJECTED_BY_PROVIDER"
+        assert attempt.submitted_to_provider_at is not None
+        assert attempt.http_status == provider_error.status_code
+        assert ledger.decision == "PERMITTED"
+        assert ledger.outcome_status == "PROVIDER_REJECTED"
+        assert ledger.cost_status == CostStatus.UNKNOWN.value
+        assert ledger.actual_cost_usd is None
+        assert ledger.retry_count == 0
+        assert lock.circuit_broken_at is None
+        assert count == 1
+        assert provider.calls == 1
+        if provider_error.status_code == 429:
+            cooldown_until = lock.cooldown_until
+            assert cooldown_until is not None
+            lock_updated_at = lock.updated_at
+            if cooldown_until.tzinfo is None:
+                cooldown_until = cooldown_until.replace(tzinfo=lock_updated_at.tzinfo or started_at.tzinfo)
+            if lock_updated_at.tzinfo is None:
+                lock_updated_at = lock_updated_at.replace(tzinfo=started_at.tzinfo)
+            cooldown_seconds = (cooldown_until - lock_updated_at).total_seconds()
+            assert 3599 <= cooldown_seconds <= 3600
+        else:
+            assert lock.cooldown_until is None
+
+
+def test_rate_limit_cooldown_blocks_then_allows_a_new_request(
+    billing_database,
+) -> None:
+    settings = _settings()
+    provider = MockLLMProvider(
+        settings,
+        failures=(
+            ProviderRateLimitError(
+                "rate limited",
+                status_code=429,
+                retry_after_seconds=60,
+            ),
+        ),
+    )
+    guard = BudgetGuard(billing_database, settings, provider=provider)
+
+    with pytest.raises(ProviderRateLimitError):
+        guard.execute_guarded(_request())
+    with pytest.raises(ProviderCooldownError):
+        guard.execute_guarded(_request())
+    assert provider.calls == 1
+
+    with billing_database() as session, session.begin():
+        lock = session.get(LLMBudgetLock, "global_llm")
+        lock.cooldown_until = utcnow() - timedelta(seconds=1)
+
+    result = guard.execute_guarded(_request())
+    assert isinstance(result, ProviderExecutionResult)
+    assert provider.calls == 2
 
 
 def test_orm_audit_records_are_immutable(billing_database) -> None:

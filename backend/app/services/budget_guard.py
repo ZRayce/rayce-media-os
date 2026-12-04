@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import random
 import time
 from dataclasses import dataclass
@@ -18,7 +19,12 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import Settings, configure_logging, get_settings
+from app.config import (
+    RESERVATION_LEASE_MARGIN_SECONDS,
+    Settings,
+    configure_logging,
+    get_settings,
+)
 from app.db.models import (
     ContentProject,
     LLMBudgetLock,
@@ -38,11 +44,14 @@ from app.providers.llm.base import (
     LLMProvider,
     PricingEvidence,
     PreDispatchRejectedError,
+    ProviderAuthError,
+    ProviderBadRequestError,
     ProviderConnectError,
     ProviderError,
     ProviderExecutionResult,
     ProviderInsufficientCreditsError,
     ProviderRateLimitError,
+    ProviderServerError,
 )
 from app.providers.llm.mock import MockLLMProvider
 from app.providers.llm.openrouter import OpenRouterFreeAdapter
@@ -54,6 +63,7 @@ COUNTED_ATTEMPT_STATES = (
     "RESERVED",
     "SUBMITTED_TO_PROVIDER",
     "SUCCEEDED",
+    "REJECTED_BY_PROVIDER",
     "UNKNOWN_EXECUTION_OUTCOME",
     "RECOVERED_EXPIRED",
 )
@@ -75,6 +85,10 @@ class AuthoritativeSettingsMissingError(BudgetGuardError):
 
 
 class CircuitBreakerOpenError(BudgetGuardError):
+    pass
+
+
+class ProviderCooldownError(BudgetGuardError):
     pass
 
 
@@ -291,7 +305,37 @@ class BudgetGuard:
                 )
                 raise ProviderConnectError("Request cancelled before dispatch.")
 
-            self._mark_submitted(attempt_id)
+            try:
+                self._mark_submitted(
+                    reservation_id,
+                    attempt_id,
+                    remaining_deadline_seconds=remaining,
+                )
+            except (CircuitBreakerOpenError, ProviderCooldownError):
+                self._finish_pre_dispatch_failure(
+                    request=normalized_request,
+                    receipt=receipt,
+                    reservation_id=reservation_id,
+                    attempt_id=attempt_id,
+                    reason="dispatch_authorization_denied",
+                    retry_count=attempt_number - 1,
+                )
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._mark_pre_send_failure(
+                    attempt_id,
+                    "deadline_elapsed_after_dispatch_authorization",
+                )
+                self._finish_pre_dispatch_failure(
+                    request=normalized_request,
+                    receipt=receipt,
+                    reservation_id=reservation_id,
+                    attempt_id=attempt_id,
+                    reason="deadline_before_provider_send",
+                    retry_count=attempt_number - 1,
+                )
+                raise BudgetGuardError("Request deadline elapsed before dispatch.")
             try:
                 result = provider.execute(
                     normalized_request,
@@ -308,6 +352,7 @@ class BudgetGuard:
                     next_attempt_id = self._create_retry_attempt(
                         reservation_id,
                         attempt_number + 1,
+                        remaining_deadline_seconds=deadline - time.monotonic(),
                     )
                     if next_attempt_id is not None:
                         attempt_number += 1
@@ -334,6 +379,21 @@ class BudgetGuard:
                     retry_count=attempt_number - 1,
                 )
                 raise exc
+            except (
+                ProviderBadRequestError,
+                ProviderAuthError,
+                ProviderInsufficientCreditsError,
+                ProviderRateLimitError,
+            ) as exc:
+                self._finish_provider_rejection(
+                    request=normalized_request,
+                    receipt=receipt,
+                    reservation_id=reservation_id,
+                    attempt_id=attempt_id,
+                    attempt_number=attempt_number,
+                    provider_error=exc,
+                )
+                raise
             except ProviderError as exc:
                 self._finish_ambiguous_failure(
                     request=normalized_request,
@@ -443,7 +503,7 @@ class BudgetGuard:
                     )
                     return _TransactionOneOutcome(denial=error)
                 if lock.cooldown_until is not None and _as_utc(lock.cooldown_until) > now:
-                    error = CircuitBreakerOpenError(
+                    error = ProviderCooldownError(
                         "Provider cooldown is active."
                     )
                     self._append_denied_ledger(
@@ -844,11 +904,11 @@ class BudgetGuard:
                         .with_for_update()
                     )
                     if lock is not None:
-                        retry_after = error.retry_after_seconds
-                        if retry_after is None:
-                            retry_after = 300.0
+                        retry_after = _bounded_cooldown_seconds(
+                            error.retry_after_seconds
+                        )
                         lock.cooldown_until = utcnow() + timedelta(
-                            seconds=min(max(retry_after, 0.0), 604_800.0)
+                            seconds=retry_after
                         )
                         lock.updated_at = utcnow()
                 self._append_denied_ledger(
@@ -937,20 +997,89 @@ class BudgetGuard:
         lock.circuit_broken_reason = "expired_reservation_requires_reconciliation"
         lock.updated_at = now
 
-    def _mark_submitted(self, attempt_id: int) -> None:
+    def _mark_submitted(
+        self,
+        reservation_id: int,
+        attempt_id: int,
+        *,
+        remaining_deadline_seconds: float,
+    ) -> None:
+        if remaining_deadline_seconds <= 0:
+            raise BudgetGuardError("Request deadline elapsed before dispatch.")
+
+        denial: BudgetGuardError | None = None
         try:
             with self._session_factory() as session, session.begin():
-                attempt = session.get(LLMRequestAttempt, attempt_id)
-                if attempt is None or attempt.status != "RESERVED":
-                    raise BudgetGuardUnavailableError(
-                        "Attempt is not in the reserved state."
+                lock = session.scalar(
+                    select(LLMBudgetLock)
+                    .where(LLMBudgetLock.lock_key == "global_llm")
+                    .with_for_update()
+                )
+                if lock is None:
+                    denial = BudgetGuardUnavailableError(
+                        "Global LLM budget lock is missing."
                     )
-                attempt.status = "SUBMITTED_TO_PROVIDER"
-                attempt.submitted_to_provider_at = utcnow()
+                else:
+                    now = utcnow()
+                    self._sweep_expired_reservations(session, lock, now)
+                    if lock.circuit_broken_at is not None:
+                        denial = CircuitBreakerOpenError(
+                            "LLM circuit breaker is open pending reconciliation."
+                        )
+                    elif (
+                        lock.cooldown_until is not None
+                        and _as_utc(lock.cooldown_until) > now
+                    ):
+                        denial = ProviderCooldownError(
+                            "Provider cooldown is active."
+                        )
+                    else:
+                        reservation = session.scalar(
+                            select(LLMBudgetReservation)
+                            .where(LLMBudgetReservation.id == reservation_id)
+                            .with_for_update()
+                        )
+                        attempt = session.scalar(
+                            select(LLMRequestAttempt)
+                            .where(LLMRequestAttempt.id == attempt_id)
+                            .with_for_update()
+                        )
+                        if reservation is None or attempt is None:
+                            denial = BudgetGuardUnavailableError(
+                                "Reservation or attempt is unavailable for dispatch."
+                            )
+                        elif (
+                            reservation.status != "RESERVED"
+                            or _as_utc(reservation.expires_at) <= now
+                        ):
+                            denial = BudgetGuardUnavailableError(
+                                "Reservation is not active for dispatch."
+                            )
+                        elif (
+                            attempt.reservation_id != reservation.id
+                            or attempt.status != "RESERVED"
+                        ):
+                            denial = BudgetGuardUnavailableError(
+                                "Attempt is not authorized for this reservation."
+                            )
+                        else:
+                            lease_window = max(
+                                self._settings.worker_lease_seconds,
+                                math.ceil(remaining_deadline_seconds)
+                                + RESERVATION_LEASE_MARGIN_SECONDS,
+                            )
+                            reservation.expires_at = now + timedelta(
+                                seconds=lease_window
+                            )
+                            reservation.updated_at = now
+                            attempt.status = "SUBMITTED_TO_PROVIDER"
+                            attempt.submitted_to_provider_at = now
         except SQLAlchemyError as exc:
             raise BudgetGuardUnavailableError(
                 "Attempt dispatch state could not be persisted."
             ) from exc
+        if denial is not None:
+            raise denial
 
     def _mark_pre_send_failure(self, attempt_id: int, reason: str) -> None:
         try:
@@ -973,8 +1102,12 @@ class BudgetGuard:
         self,
         reservation_id: int,
         attempt_number: int,
+        *,
+        remaining_deadline_seconds: float,
     ) -> int | None:
-        now = utcnow()
+        if remaining_deadline_seconds <= 0:
+            return None
+
         try:
             with self._session_factory() as session, session.begin():
                 lock = session.scalar(
@@ -982,15 +1115,24 @@ class BudgetGuard:
                     .where(LLMBudgetLock.lock_key == "global_llm")
                     .with_for_update()
                 )
+                if lock is None:
+                    return None
+                now = utcnow()
+                self._sweep_expired_reservations(session, lock, now)
+                if lock.circuit_broken_at is not None or (
+                    lock.cooldown_until is not None
+                    and _as_utc(lock.cooldown_until) > now
+                ):
+                    return None
                 reservation = session.scalar(
                     select(LLMBudgetReservation)
                     .where(LLMBudgetReservation.id == reservation_id)
                     .with_for_update()
                 )
                 if (
-                    lock is None
-                    or reservation is None
+                    reservation is None
                     or reservation.status != "RESERVED"
+                    or _as_utc(reservation.expires_at) <= now
                     or lock.circuit_broken_at is not None
                     or (
                         lock.cooldown_until is not None
@@ -1025,6 +1167,13 @@ class BudgetGuard:
                     settings_row.max_llm_requests_per_minute,
                 ):
                     return None
+                lease_window = max(
+                    self._settings.worker_lease_seconds,
+                    math.ceil(remaining_deadline_seconds)
+                    + RESERVATION_LEASE_MARGIN_SECONDS,
+                )
+                reservation.expires_at = now + timedelta(seconds=lease_window)
+                reservation.updated_at = now
                 attempt = LLMRequestAttempt(
                     reservation_id=reservation_id,
                     attempt_number=attempt_number,
@@ -1118,17 +1267,17 @@ class BudgetGuard:
         provider_error: ProviderError,
     ) -> None:
         def finish(session: Session, now: datetime) -> None:
+            lock = session.scalar(
+                select(LLMBudgetLock)
+                .where(LLMBudgetLock.lock_key == "global_llm")
+                .with_for_update()
+            )
             reservation = session.scalar(
                 select(LLMBudgetReservation)
                 .where(LLMBudgetReservation.id == reservation_id)
                 .with_for_update()
             )
             attempt = session.get(LLMRequestAttempt, attempt_id)
-            lock = session.scalar(
-                select(LLMBudgetLock)
-                .where(LLMBudgetLock.lock_key == "global_llm")
-                .with_for_update()
-            )
             if reservation is None or attempt is None or lock is None:
                 raise BudgetGuardUnavailableError(
                     "Reservation state is unavailable after provider dispatch."
@@ -1144,12 +1293,18 @@ class BudgetGuard:
             reservation.updated_at = now
             lock.circuit_broken_at = now
             lock.circuit_broken_reason = _safe_reason(reason)
-            if isinstance(provider_error, ProviderRateLimitError):
-                cooldown = provider_error.retry_after_seconds
-                if cooldown is None:
-                    cooldown = 300.0
+            if (
+                isinstance(provider_error, ProviderRateLimitError)
+                or (
+                    isinstance(provider_error, ProviderServerError)
+                    and provider_error.status_code == 503
+                )
+            ):
+                cooldown = _bounded_cooldown_seconds(
+                    provider_error.retry_after_seconds
+                )
                 lock.cooldown_until = now + timedelta(
-                    seconds=min(max(cooldown, 0.0), 604_800.0)
+                    seconds=cooldown
                 )
             lock.updated_at = now
             session.add(
@@ -1187,6 +1342,96 @@ class BudgetGuard:
             requested_model_id=receipt.pinned_model_id,
         )
 
+    def _finish_provider_rejection(
+        self,
+        *,
+        request: LLMExecutionRequest,
+        receipt: FreeEligibilityReceipt,
+        reservation_id: int,
+        attempt_id: int,
+        attempt_number: int,
+        provider_error: ProviderError,
+    ) -> None:
+        reason = self._provider_error_code(provider_error)
+
+        def finish(session: Session, now: datetime) -> None:
+            lock = session.scalar(
+                select(LLMBudgetLock)
+                .where(LLMBudgetLock.lock_key == "global_llm")
+                .with_for_update()
+            )
+            reservation = session.scalar(
+                select(LLMBudgetReservation)
+                .where(LLMBudgetReservation.id == reservation_id)
+                .with_for_update()
+            )
+            attempt = session.get(LLMRequestAttempt, attempt_id)
+            if reservation is None or attempt is None or lock is None:
+                raise BudgetGuardUnavailableError(
+                    "Reservation state is unavailable after provider rejection."
+                )
+            if reservation.status != "RESERVED":
+                return
+
+            estimated_cost = reservation.reserved_cost_usd
+            attempt.status = "REJECTED_BY_PROVIDER"
+            attempt.completed_at = now
+            attempt.http_status = provider_error.status_code
+            attempt.normalized_error_code = _safe_reason(reason)
+            reservation.status = "RELEASED"
+            reservation.reserved_cost_usd = Decimal("0.000000")
+            reservation.reserved_tokens = 0
+            reservation.reconciliation_reason = None
+            reservation.updated_at = now
+
+            if isinstance(provider_error, ProviderRateLimitError):
+                cooldown_until = now + timedelta(
+                    seconds=_bounded_cooldown_seconds(
+                        provider_error.retry_after_seconds
+                    )
+                )
+                if (
+                    lock.cooldown_until is None
+                    or _as_utc(lock.cooldown_until) < cooldown_until
+                ):
+                    lock.cooldown_until = cooldown_until
+                lock.updated_at = now
+
+            session.add(
+                LLMUsageLedger(
+                    request_id=reservation.request_id,
+                    reservation_id=reservation.id,
+                    project_id=reservation.project_id,
+                    provider_name=reservation.provider_name,
+                    requested_model_id=reservation.requested_model_id,
+                    actual_model_id=None,
+                    request_category=reservation.request_category,
+                    decision="PERMITTED",
+                    outcome_status="PROVIDER_REJECTED",
+                    input_tokens=None,
+                    output_tokens=None,
+                    cached_tokens=None,
+                    total_tokens=None,
+                    estimated_cost_usd=estimated_cost,
+                    actual_cost_usd=None,
+                    cost_status=CostStatus.UNKNOWN.value,
+                    pricing_evidence=_pricing_evidence_dict(
+                        receipt.pricing_evidence
+                    ),
+                    raw_usage_evidence={},
+                    retry_count=attempt_number - 1,
+                    failure_reason=_safe_reason(reason),
+                    recorded_at=now,
+                )
+            )
+
+        self._run_accounting_transaction(
+            finish,
+            request_id=str(request.request_id),
+            reservation_id=reservation_id,
+            requested_model_id=receipt.pinned_model_id,
+        )
+
     def _finish_result(
         self,
         *,
@@ -1200,17 +1445,17 @@ class BudgetGuard:
         reason: str | None,
     ) -> None:
         def finish(session: Session, now: datetime) -> None:
+            lock = session.scalar(
+                select(LLMBudgetLock)
+                .where(LLMBudgetLock.lock_key == "global_llm")
+                .with_for_update()
+            )
             reservation = session.scalar(
                 select(LLMBudgetReservation)
                 .where(LLMBudgetReservation.id == reservation_id)
                 .with_for_update()
             )
             attempt = session.get(LLMRequestAttempt, attempt_id)
-            lock = session.scalar(
-                select(LLMBudgetLock)
-                .where(LLMBudgetLock.lock_key == "global_llm")
-                .with_for_update()
-            )
             if reservation is None or attempt is None or lock is None:
                 raise BudgetGuardUnavailableError(
                     "Reservation state is unavailable after provider response."
@@ -1436,8 +1681,13 @@ class BudgetGuard:
         self,
         reservation_id: int,
         attempt_number: int,
+        remaining_deadline_seconds: float,
     ) -> int | None:
-        return self._create_retry_attempt(reservation_id, attempt_number)
+        return self._create_retry_attempt(
+            reservation_id,
+            attempt_number,
+            remaining_deadline_seconds=remaining_deadline_seconds,
+        )
 
 
 class LLMGateway:
@@ -1692,6 +1942,12 @@ def _safe_reason(value: str) -> str:
         if character.isalnum() or character in {"_", "-", "."}
     )
     return safe[:240] or "unknown_failure"
+
+
+def _bounded_cooldown_seconds(retry_after: float | None) -> float:
+    if retry_after is None or not math.isfinite(retry_after):
+        return 300.0
+    return min(max(retry_after, 1.0), 3600.0)
 
 
 def _cost_exceeds_storage(value: Decimal) -> bool:
